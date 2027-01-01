@@ -1,4 +1,5 @@
 mod beam;
+mod otf_dfa;
 mod unigram;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -618,6 +619,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Stream>()?;
     m.add_class::<beam::BeamFst>()?;
     m.add_class::<beam::BeamStream>()?;
+    m.add_class::<otf_dfa::OtfDfa>()?;
+    m.add_class::<otf_dfa::OtfDfaStream>()?;
     m.add_function(wrap_pyfunction!(convert_unigram_fst, m)?)?;
     m.add_function(wrap_pyfunction!(encode_unigram_fst, m)?)?;
     Ok(())
