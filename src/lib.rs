@@ -1,5 +1,5 @@
 mod beam;
-mod otf_dfa;
+pub mod otf_dfa;
 mod unigram;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
