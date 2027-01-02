@@ -3,7 +3,7 @@
 import unittest
 from itertools import product
 
-from push2tok import OtfDFA
+from push2tok import OtfBPE
 
 VOCAB = {"a": 0, "b": 1, "c": 2, "ab": 3, "bc": 4, "abc": 5, "cc": 6}
 MERGES = [("a", "b"), ("b", "c"), ("ab", "c"), ("c", "c")]
@@ -25,9 +25,9 @@ def canonical_bpe(text):
     return [VOCAB[token] for token in tokens]
 
 
-class OtfDFATests(unittest.TestCase):
+class OtfBPETests(unittest.TestCase):
     def test_all_inputs_and_chunk_sizes_match_canonical_bpe(self):
-        model = OtfDFA(VOCAB, MERGES)
+        model = OtfBPE(VOCAB, MERGES)
         self.assertEqual(model.merge_count, 4)
         for length in range(1, 7):
             for characters in product("abc", repeat=length):
@@ -43,7 +43,7 @@ class OtfDFATests(unittest.TestCase):
                     self.assertEqual(actual, expected, (text, chunk_size))
 
     def test_early_output_is_safe_for_all_continuations(self):
-        model = OtfDFA(VOCAB, MERGES)
+        model = OtfBPE(VOCAB, MERGES)
         continuations = [""] + [
             "".join(characters)
             for length in range(1, 4)
@@ -60,7 +60,7 @@ class OtfDFATests(unittest.TestCase):
                                      (prefix, continuation))
 
     def test_reset_finish_and_invalid_chunk_rollback(self):
-        stream = OtfDFA(VOCAB, MERGES).stream()
+        stream = OtfBPE(VOCAB, MERGES).stream()
         with self.assertRaisesRegex(ValueError, "no base token"):
             stream.push(b"ax")
         self.assertEqual(stream.push(b"a"), [])
@@ -75,7 +75,7 @@ class OtfDFATests(unittest.TestCase):
 
     def test_rejects_non_proper_merges(self):
         with self.assertRaisesRegex(ValueError, "earlier merge"):
-            OtfDFA(VOCAB, [("ab", "c")])
+            OtfBPE(VOCAB, [("ab", "c")])
 
 
 if __name__ == "__main__":

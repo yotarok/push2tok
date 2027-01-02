@@ -75,20 +75,20 @@ From Python (`uv run python`):
 The token IDs match `normalizer.encode(...)`. This is beam search: a beam width
 that is too small can change the result.
 
-## On-the-fly canonical BPE with OtfDFA
+## On-the-fly canonical BPE with OtfBPE
 
-`OtfDFA` keeps the merge gadgets as a lazy pipeline instead of statically
+`OtfBPE` keeps the merge gadgets as a lazy pipeline instead of statically
 composing them. The deterministic base-byte input means there is a single
 canonical hypothesis, so no beam-width parameter is needed:
 
 ```python
 import json
 from transformers import AutoTokenizer
-from push2tok import OtfDFA
+from push2tok import OtfBPE
 
 tokenizer = AutoTokenizer.from_pretrained("Qwen/Qwen3-TTS-12Hz-1.7B-Base")
 model = json.loads(tokenizer._tokenizer.to_str())["model"]
-otf = OtfDFA(model["vocab"], [tuple(merge) for merge in model["merges"]])
+otf = OtfBPE(model["vocab"], [tuple(merge) for merge in model["merges"]])
 
 stream = otf.stream()
 committed = stream.push("こんに".encode())
@@ -98,30 +98,31 @@ assert committed == tokenizer.encode("こんにちは。", add_special_tokens=Fa
 ```
 
 Memory is proportional to the number of merge rules, not the number of states
-in a composed FST. `OtfDFA` implements raw byte-level BPE; Unicode
+in a composed FST. `OtfBPE` implements raw byte-level BPE; Unicode
 normalization and the Hugging Face pre-tokenizer remain the caller's
 responsibility.
 
 ### Concrete state and transition API
 
-The Rust module also exposes `OtfDfaState` and `OtfDfaInput`. Transition results
-are plain `(OtfDfaState, Option<u32>)` tuples rather than a dedicated struct:
+The Rust module also exposes `OtfBpeState` and `OtfBpeInput`. Transition results
+are plain `(OtfBpeState, Vec<u32>)` tuples rather than a dedicated struct:
 
 ```rust
-use push2tok::otf_dfa::{OtfDfaInput, OtfDfaState};
+use push2tok::otf_bpe::{OtfBpeInput, OtfBpeState};
 
-let mut state: OtfDfaState = model.start_state();
-let step = model.step(&state, OtfDfaInput::Symbol(b'a')).unwrap();
+let mut state: OtfBpeState = model.start_state();
+let step = model.step(&state, OtfBpeInput::Symbol(b'a')).unwrap();
 state = step.0;
-assert_eq!(step.1, None); // output epsilon
+assert!(step.1.is_empty()); // output epsilon
 
-// OtfDfaInput::Epsilon is currently unimplemented.
+// OtfBpeInput::Epsilon is currently unimplemented.
 
-state = model.finalize(&state);
-// OtfDFAStream::finish() flushes pending state directly.
+// OtfBPEStream::finish() flushes pending state directly.
 ```
 
-`OtfDfaState` stores pending merge inputs, a ready-output queue, and the
-finalization flag. Input epsilon is currently unimplemented; the high-level
-stream drains ready output and flushes pending state directly. The byte-input
-transitions and high-level streaming behavior are otherwise identical.
+Each step returns `(next_state, output_tokens)`, so an empty vector represents
+output epsilon and multiple tokens can be returned without a ready queue.
+`OtfBpeState` contains only the direct product of merge-gadget states. Input
+epsilon is currently unimplemented; `OtfBPEStream::finish()` flushes pending
+state directly. The stream's `finished` flag is only a guard against accidental
+reuse after `finish()`.

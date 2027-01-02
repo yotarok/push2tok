@@ -1,4 +1,25 @@
-//! On-the-fly canonical byte-level BPE without a statically composed FST.
+//! On-the-fly BPE without a statically composed FST.
+//!
+//! This module implements the merge-gadget construction of Cognetta and
+//! Okazaki (2024), "Tokenization as Finite-State Transduction".
+//! <https://arxiv.org/abs/2410.15696>
+//!
+//! Conceptually, the composed FST is `B ∘ G1 ∘ G2 ∘ ... ∘ GN`, where `B` is a
+//! base transducer from raw bytes to base token IDs, and every `Gi` is the
+//! Figure 5 merge gadget for the i-th BPE merge rule. The composition is
+//! evaluated on the fly; no composed FST is materialized.
+//!
+//! A merge gadget FST Gi is defined as follows:
+//!
+//! ```mermaid
+//! flowchart LR
+//!   q0[Initial] -- "x ∉ {left, merged} : x" --> q0
+//!   q0[Initial] -- "x = left : ε" --> q1[Pending]
+//!   q1[Pending] -- "x = right : merged" --> q0[Initial]
+//!   q1[Pending] -- "x = left : left" --> q1[Pending]
+//!   q1[Pending] -- "φ : left" --> q2[Aborted]
+//!   q2[Aborted] -- "x ∉ {left, right, merged} : x" --> q0[Initial]
+//! ```
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -15,25 +36,35 @@ struct MergeRule {
 }
 
 #[derive(Clone, Debug)]
-struct OtfDfaMachine {
+struct OtfBpeMachine {
     base_tokens: Vec<Option<u32>>,
     rules: Vec<MergeRule>,
 }
 
-/// The explicit state of the on-the-fly composition.
-///
-/// It stores pending merge inputs, ready output tokens, and whether end-of-input
-/// finalization has started.
-#[derive(Clone, Debug)]
-pub struct OtfDfaState {
-    pending: Vec<Option<u32>>,
-    ready: VecDeque<u32>,
-    finalizing: bool,
+/// The state of one Figure 5 merge gadget.
+#[repr(u8)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MergeGadgetState {
+    /// q0: the initial state with no pending left token.
+    Initial = 0,
+    /// q1: the active state holding a left token and awaiting its right token.
+    Pending = 1,
+    // /// q2: the abort state, which is handled eagerly and never stored.
+    // Aborted = 2,
 }
 
-/// An input byte or the input-epsilon marker for OtfDFA.
+/// The explicit state of the on-the-fly composition.
+///
+/// `layers` is the direct product of Figure 5 gadget states. No output-buffer
+/// or finalization state is needed.
 #[derive(Clone, Debug)]
-pub enum OtfDfaInput {
+pub struct OtfBpeState {
+    layers: Vec<MergeGadgetState>,
+}
+
+/// An input byte or the input-epsilon marker for OtfBPE.
+#[derive(Clone, Debug)]
+pub enum OtfBpeInput {
     /// Input epsilon, which is currently unimplemented and panics when used.
     Epsilon,
     /// One raw input byte.
@@ -63,7 +94,7 @@ fn byte_decoder() -> HashMap<char, u8> {
         .collect()
 }
 
-impl OtfDfaMachine {
+impl OtfBpeMachine {
     fn new(vocab: HashMap<String, u32>, merges: Vec<(String, String)>) -> PyResult<Self> {
         let decoder = byte_decoder();
         let mut base_tokens = vec![None; 256];
@@ -124,82 +155,71 @@ impl OtfDfaMachine {
         Ok(Self { base_tokens, rules })
     }
 
-    fn start_state(&self) -> OtfDfaState {
-        OtfDfaState {
-            pending: vec![None; self.rules.len()],
-            ready: VecDeque::new(),
-            finalizing: false,
+    fn start_state(&self) -> OtfBpeState {
+        OtfBpeState {
+            layers: vec![MergeGadgetState::Initial; self.rules.len()],
         }
     }
 
-    fn feed(&self, state: &mut OtfDfaState, layer: usize, token: u32) {
+    fn feed(&self, state: &mut OtfBpeState, layer: usize, token: u32, output: &mut Vec<u32>) {
         let mut queue = VecDeque::from([(layer, token)]);
         while let Some((layer, token)) = queue.pop_front() {
             let Some(rule) = self.rules.get(layer) else {
-                state.ready.push_back(token);
+                output.push(token);
                 continue;
             };
-            match state.pending[layer] {
-                None if token == rule.left => {
-                    state.pending[layer] = Some(rule.left);
+            match state.layers[layer] {
+                MergeGadgetState::Initial if token == rule.left => {
+                    state.layers[layer] = MergeGadgetState::Pending;
                 }
-                None => queue.push_back((layer + 1, token)),
-                Some(_) if token == rule.right => {
-                    state.pending[layer] = None;
+                MergeGadgetState::Initial => queue.push_back((layer + 1, token)),
+                MergeGadgetState::Pending if token == rule.right => {
+                    state.layers[layer] = MergeGadgetState::Initial;
                     queue.push_back((layer + 1, rule.merged));
                 }
-                Some(left) if token == left && rule.left != rule.right => {
+                MergeGadgetState::Pending if token == rule.left && rule.left != rule.right => {
                     // Keep the new left token pending while flushing the older
                     // one. This implements leftmost, non-overlapping merges.
-                    queue.push_back((layer + 1, left));
+                    queue.push_back((layer + 1, rule.left));
                 }
-                Some(left) => {
-                    state.pending[layer] = None;
-                    queue.push_back((layer + 1, left));
+                MergeGadgetState::Pending => {
+                    state.layers[layer] = MergeGadgetState::Initial;
+                    queue.push_back((layer + 1, rule.left));
                     queue.push_back((layer + 1, token));
                 }
             }
         }
     }
 
-    fn step(&self, state: &OtfDfaState, input: OtfDfaInput) -> Option<(OtfDfaState, Option<u32>)> {
+    fn step(&self, state: &OtfBpeState, input: OtfBpeInput) -> Option<(OtfBpeState, Vec<u32>)> {
         match input {
-            OtfDfaInput::Symbol(byte) => {
-                if state.finalizing || !state.ready.is_empty() {
-                    return None;
-                }
+            OtfBpeInput::Symbol(byte) => {
                 let token = self.base_tokens[usize::from(byte)]?;
                 let mut next = state.clone();
-                self.feed(&mut next, 0, token);
-                Some((next, None))
+                let mut output = Vec::new();
+                self.feed(&mut next, 0, token, &mut output);
+                Some((next, output))
             }
-            OtfDfaInput::Epsilon => unimplemented!("input epsilon is not implemented"),
+            OtfBpeInput::Epsilon => unimplemented!("input epsilon is not implemented"),
         }
     }
 
-    fn finalize(&self, state: &OtfDfaState) -> OtfDfaState {
-        let mut next = state.clone();
-        next.finalizing = true;
-        next
+    fn is_final(&self, state: &OtfBpeState) -> bool {
+        state
+            .layers
+            .iter()
+            .all(|layer| *layer == MergeGadgetState::Initial)
     }
 
-    fn is_final(&self, state: &OtfDfaState) -> bool {
-        state.ready.is_empty() && state.pending.iter().all(Option::is_none)
-    }
-
-    fn drain_ready(&self, state: &mut OtfDfaState, output: &mut Vec<u32>) {
-        while let Some(token) = state.ready.pop_front() {
-            output.push(token);
-        }
-    }
-
-    fn finish(&self, state: &mut OtfDfaState, output: &mut Vec<u32>) {
+    fn finish(&self, state: &mut OtfBpeState) -> Vec<u32> {
+        let mut output = Vec::new();
         for layer in 0..self.rules.len() {
-            if let Some(token) = state.pending[layer].take() {
-                self.feed(state, layer + 1, token);
+            if state.layers[layer] == MergeGadgetState::Pending {
+                state.layers[layer] = MergeGadgetState::Initial;
+                self.feed(state, layer + 1, self.rules[layer].left, &mut output);
             }
         }
-        self.drain_ready(state, output);
+        output
     }
 }
 
@@ -207,47 +227,38 @@ impl OtfDfaMachine {
 ///
 /// This implements raw byte-level BPE without NFC or pre-tokenizer processing.
 #[derive(Clone, Debug)]
-#[pyclass(name = "OtfDFA", module = "push2tok._native")]
-pub struct OtfDfa {
-    machine: Arc<OtfDfaMachine>,
+#[pyclass(name = "OtfBPE", module = "push2tok._native")]
+pub struct OtfBpe {
+    machine: Arc<OtfBpeMachine>,
 }
 
-impl OtfDfa {
+impl OtfBpe {
     /// Return the initial composition state.
-    pub fn start_state(&self) -> OtfDfaState {
+    pub fn start_state(&self) -> OtfBpeState {
         self.machine.start_state()
     }
 
     /// Apply one input-consuming or input-epsilon transition.
     ///
-    /// The returned tuple contains the next state and an optional output token.
-    /// `None` as the second element represents output epsilon.
+    /// The returned tuple contains the next state and all output tokens produced
+    /// by this transition. An empty vector represents output epsilon.
     ///
     /// # Panics
     ///
-    /// Panics when `input` is `OtfDfaInput::Epsilon`, because input epsilon is
+    /// Panics when `input` is `OtfBpeInput::Epsilon`, because input epsilon is
     /// not implemented.
-    pub fn step(
-        &self,
-        state: &OtfDfaState,
-        input: OtfDfaInput,
-    ) -> Option<(OtfDfaState, Option<u32>)> {
+    pub fn step(&self, state: &OtfBpeState, input: OtfBpeInput) -> Option<(OtfBpeState, Vec<u32>)> {
         self.machine.step(state, input)
     }
 
-    /// Prepare a state for end-of-input flushing.
-    pub fn finalize(&self, state: &OtfDfaState) -> OtfDfaState {
-        self.machine.finalize(state)
-    }
-
     /// Return whether all pending work and output has been flushed.
-    pub fn is_final(&self, state: &OtfDfaState) -> bool {
+    pub fn is_final(&self, state: &OtfBpeState) -> bool {
         self.machine.is_final(state)
     }
 }
 
 #[pymethods]
-impl OtfDfa {
+impl OtfBpe {
     /// Construct a model from a byte-level BPE vocabulary and ordered merges.
     ///
     /// # Errors
@@ -257,7 +268,7 @@ impl OtfDfa {
     #[new]
     fn new(vocab: HashMap<String, u32>, merges: Vec<(String, String)>) -> PyResult<Self> {
         Ok(Self {
-            machine: Arc::new(OtfDfaMachine::new(vocab, merges)?),
+            machine: Arc::new(OtfBpeMachine::new(vocab, merges)?),
         })
     }
 
@@ -268,8 +279,8 @@ impl OtfDfa {
     }
 
     /// Create an independent streaming state.
-    fn stream(&self) -> OtfDfaStream {
-        OtfDfaStream {
+    fn stream(&self) -> OtfBpeStream {
+        OtfBpeStream {
             machine: self.machine.clone(),
             state: self.start_state(),
             finished: false,
@@ -289,22 +300,22 @@ impl OtfDfa {
 ///
 /// Each stream owns its pending merge state and can be reset independently.
 #[derive(Clone, Debug)]
-#[pyclass(name = "OtfDFAStream", module = "push2tok._native")]
-pub struct OtfDfaStream {
-    machine: Arc<OtfDfaMachine>,
-    state: OtfDfaState,
+#[pyclass(name = "OtfBPEStream", module = "push2tok._native")]
+pub struct OtfBpeStream {
+    machine: Arc<OtfBpeMachine>,
+    state: OtfBpeState,
     finished: bool,
 }
 
 #[pymethods]
-impl OtfDfaStream {
+impl OtfBpeStream {
     /// Return the number of merge layers with a pending left token.
     #[getter]
     fn pending_layers(&self) -> usize {
         self.state
-            .pending
+            .layers
             .iter()
-            .filter(|token| token.is_some())
+            .filter(|&layer| *layer == MergeGadgetState::Pending)
             .count()
     }
 
@@ -327,10 +338,10 @@ impl OtfDfaStream {
             }
             let step = self
                 .machine
-                .step(&state, OtfDfaInput::Symbol(byte))
+                .step(&state, OtfBpeInput::Symbol(byte))
                 .expect("every base byte has a transition");
             state = step.0;
-            self.machine.drain_ready(&mut state, &mut output);
+            output.extend(step.1);
         }
         self.state = state;
         Ok(output)
@@ -345,10 +356,7 @@ impl OtfDfaStream {
         if self.finished {
             return Err(PyRuntimeError::new_err("stream is finished; call reset()"));
         }
-        let mut state = self.machine.finalize(&self.state);
-        let mut output = Vec::new();
-        self.machine.finish(&mut state, &mut output);
-        self.state = state;
+        let output = self.machine.finish(&mut self.state);
         self.finished = true;
         Ok(output)
     }
@@ -364,7 +372,7 @@ impl OtfDfaStream {
 mod tests {
     use super::*;
 
-    fn toy_model() -> OtfDfa {
+    fn toy_model() -> OtfBpe {
         let vocab = HashMap::from([
             ("a".to_string(), 0),
             ("b".to_string(), 1),
@@ -380,7 +388,7 @@ mod tests {
             ("ab".to_string(), "c".to_string()),
             ("c".to_string(), "c".to_string()),
         ];
-        OtfDfa::new(vocab, merges).expect("valid toy BPE")
+        OtfBpe::new(vocab, merges).expect("valid toy BPE")
     }
 
     #[test]
@@ -390,14 +398,12 @@ mod tests {
         let mut output = Vec::new();
         for &byte in b"bcababcc" {
             let step = model
-                .step(&state, OtfDfaInput::Symbol(byte))
+                .step(&state, OtfBpeInput::Symbol(byte))
                 .expect("base transition");
-            assert!(step.1.is_none());
             state = step.0;
-            model.machine.drain_ready(&mut state, &mut output);
+            output.extend(step.1);
         }
-        state = model.finalize(&state);
-        model.machine.finish(&mut state, &mut output);
+        output.extend(model.machine.finish(&mut state));
         assert_eq!(output, [4, 3, 5, 2]);
         assert!(model.is_final(&state));
     }
